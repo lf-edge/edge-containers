@@ -1,6 +1,8 @@
 package registry
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -100,7 +102,107 @@ func (f *FilesTarget) Pusher(ctx context.Context, ref string) (remotes.Pusher, e
 		ref:    tag,
 		hash:   hash,
 	}
-	return content.NewDecompress(pusher, content.WithMultiWriterIngester()), nil
+	return &decompressPusher{
+		files:      pusher,
+		decompress: content.NewDecompress(pusher, content.WithMultiWriterIngester()),
+	}, nil
+}
+
+// decompressPusher unpacks tar layers, gzipped or not, with untarByName and
+// passes every other layer to oras' Decompress. oras' untar stage returns at
+// the end of the tar without reading the rest of its input, so its gunzip
+// stage blocks forever on its last write when the gzip stream's final read
+// returns no data (a sync flush followed by an empty final block, as skopeo
+// writes it), and the pull never finishes.
+type decompressPusher struct {
+	files      *filesPusher
+	decompress remotes.Pusher
+}
+
+func (d *decompressPusher) Push(ctx context.Context, desc ocispec.Descriptor) (ctrcontent.Writer, error) {
+	gzipped, tarred, mediaType := layerEncoding(desc.MediaType)
+	if !tarred {
+		return d.decompress.Push(ctx, desc)
+	}
+	desc.MediaType = mediaType
+	writers, err := d.files.Pushers(ctx, desc)
+	if err != nil {
+		return nil, err
+	}
+	blocksize := content.DefaultBlocksize
+	opts := []content.WriterOpt{}
+	if d.files.target.BlockSize > 0 {
+		blocksize = d.files.target.BlockSize
+		opts = append(opts, content.WithBlocksize(blocksize))
+	}
+	return content.NewPassthroughMultiWriter(writers, func(r io.Reader, getwriter func(name string) io.Writer, done chan<- error) {
+		done <- untarByName(r, gzipped, getwriter, make([]byte, blocksize))
+	}, opts...), nil
+}
+
+// untarByName writes each tar entry read from r to the writer getwriter
+// returns for its name, skipping entries without one, then reads r to its end
+// so that every write into r completes. On error it closes r with the error,
+// which fails those writes instead of leaving them blocked.
+func untarByName(r io.Reader, gzipped bool, getwriter func(name string) io.Writer, buf []byte) (err error) {
+	defer func() {
+		if c, ok := r.(interface{ CloseWithError(error) error }); ok && err != nil {
+			c.CloseWithError(err)
+		}
+	}()
+	src := r
+	if gzipped {
+		gz, err := gzip.NewReader(r)
+		if err != nil {
+			return fmt.Errorf("could not read layer as gzip: %v", err)
+		}
+		defer gz.Close()
+		src = gz
+	}
+	tr := tar.NewReader(src)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("tar header read error: %v", err)
+		}
+		w := getwriter(hdr.Name)
+		if w == nil {
+			continue
+		}
+		if _, err := io.CopyBuffer(w, tr, buf); err != nil {
+			return fmt.Errorf("error writing %s: %v", hdr.Name, err)
+		}
+	}
+	if _, err := io.CopyBuffer(io.Discard, src, buf); err != nil {
+		return fmt.Errorf("error reading past the end of the tar: %v", err)
+	}
+	if _, err := io.CopyBuffer(io.Discard, r, buf); err != nil {
+		return fmt.Errorf("error reading past the end of the layer: %v", err)
+	}
+	return nil
+}
+
+// layerEncoding reports whether a media type says the layer is gzipped and/or
+// a tar, and returns it with those suffixes removed, matching oras'
+// Decompress.
+func layerEncoding(mediaType string) (gzipped, tarred bool, mt string) {
+	mt = mediaType
+	switch {
+	case strings.HasSuffix(mt, "+gzip"):
+		mt = strings.TrimSuffix(mt, "+gzip")
+		gzipped = true
+	case strings.HasSuffix(mt, ".gzip"):
+		mt = strings.TrimSuffix(mt, ".gzip")
+		gzipped = true
+	}
+	if strings.HasSuffix(mt, ".tar") {
+		mt = strings.TrimSuffix(mt, ".tar")
+		tarred = true
+	}
+	return gzipped, tarred, mt
 }
 
 func (f *FilesTarget) Writer(ctx context.Context, opts ...ctrcontent.WriterOpt) (ctrcontent.Writer, error) {
